@@ -1,0 +1,13 @@
+node_modules/
+.build/
+companion/.build/
+ios/Pods/
+ios/build/
+**/xcuserdata/
+ios/.xcode.env.local
+*.mobileprovision
+*.log
+.DS_Store
+qa/
+evidence/
+RN_DEV_READY.json

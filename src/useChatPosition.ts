@@ -1,0 +1,88 @@
+import {useCallback, useEffect, useRef, useState} from 'react';
+import {ScrollView, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {atLatest, locateRow, restoreY, type ChatPosition, type RowBox} from './reading';
+import {phone} from './store';
+
+type ScrollEvent = NativeSyntheticEvent<NativeScrollEvent>;
+
+export function useChatPosition(mac: string, storageKey: string, focused: boolean, tail: string) {
+  const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const [initial] = useState(() => phone.get<ChatPosition>(storageKey, atLatest));
+  const position = useRef(initial);
+  const boxes = useRef(new Map<string, RowBox>()).current;
+  const moving = useRef(false);
+  const visible = useRef(focused);
+  visible.current = focused;
+  const frame = useRef(0);
+  const lastTail = useRef(tail);
+  const [away, setAway] = useState(!initial.follow);
+  const [unread, setUnread] = useState(!!initial.unread);
+
+  const restore = useCallback(() => {
+    cancelAnimationFrame(frame.current);
+    if (!visible.current || moving.current) return;
+    frame.current = requestAnimationFrame(() => {
+      if (!visible.current || moving.current) return;
+      if (position.current.follow) scroll.current?.scrollToEnd({animated: false});
+      else
+        scroll.current?.scrollTo({
+          y: Math.max(0, restoreY(position.current, boxes)),
+          animated: false,
+        });
+    });
+  }, [boxes]);
+  const measure = useCallback(
+    (id: string, box: RowBox) => {
+      boxes.set(id, box);
+      if (id === position.current.turn) restore();
+    },
+    [boxes, restore],
+  );
+  const save = useCallback(() => {
+    phone.saveReading(mac, storageKey, position.current);
+  }, [mac, storageKey]);
+  useEffect(() => {
+    if (focused) restore();
+    return () => cancelAnimationFrame(frame.current);
+  }, [focused, restore]);
+  useEffect(() => () => save(), [save]);
+  useEffect(() => {
+    if (lastTail.current !== tail && !position.current.follow) {
+      position.current = {...position.current, unread: true};
+      setUnread(true);
+    }
+    lastTail.current = tail;
+  }, [tail]);
+  function observe(e: ScrollEvent) {
+    if (!moving.current || !visible.current) return;
+    const {contentOffset, contentSize, layoutMeasurement} = e.nativeEvent;
+    const y = Math.max(0, contentOffset.y);
+    if (contentSize.height - layoutMeasurement.height - y < 24) {
+      position.current = atLatest;
+      setAway(false);
+      setUnread(false);
+    } else {
+      setAway(true);
+      position.current = {...locateRow(y, boxes), unread: position.current.unread};
+    }
+  }
+  function begin() {
+    cancelAnimationFrame(frame.current);
+    moving.current = true;
+  }
+  function end(e: ScrollEvent) {
+    observe(e);
+    moving.current = false;
+    save();
+  }
+  function latest() {
+    moving.current = false;
+    position.current = atLatest;
+    setUnread(false);
+    setAway(false);
+    save();
+    cancelAnimationFrame(frame.current);
+    scroll.current?.scrollToEnd({animated: true});
+  }
+  return {scroll, measure, restore, begin, observe, end, unread, away, latest};
+}

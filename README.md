@@ -1,0 +1,91 @@
+# Pokerex
+
+iOS mobile companion for [Rex](https://rex.superlogical.com) — control local Mac terminals and AI coding agents (**Codex**, **Claude Code**, **agy**) from your iPhone over mutual-TLS (LAN or relay).
+
+> **Mac Companion CLI**: The companion daemon and `pokerex` CLI live in a dedicated repository: **[horseson2018/pokerex-cli](https://github.com/horseson2018/pokerex-cli)**.
+
+[简体中文](#简体中文)
+
+---
+
+## Highlights
+
+- **Pure Apple Monochrome UI (Light & Dark)** — Tactile monochrome keycap bubbles, `5×5` plucked-string thinking dot matrix, native SF Symbols, native haptics, and zero-clutter chat/terminal duality.
+- **Dual-View Chat & Terminal** — Seamless animated toggle between structured agent conversation (with neutral collapsed tool groups, horizontal code scrolling, turn end timestamps, and inline image attachments) and live Ghostty-powered terminal canvas.
+- **Adaptive Mobile Terminal** — Automatically adapts to phone viewport dimensions (`Auto · Fit Phone`) on enter and restores Mac PTY size on exit, with pinch-to-zoom 2D TUI rendering for full-screen tools (`lazygit`, `yazi`, `vim`, `htop`).
+- **Synced Rex Hierarchy** — Mirrors Mac Rex sessions, tabs, and live panel titles; create new windows and split panels directly from iPhone.
+- **Bilingual iOS App (EN / 中文)** — Follows iOS system language automatically with instant in-app switching (`System / 中文 / English`).
+
+---
+
+## Repository Structure
+
+```text
+.
+├── App.tsx       # React Native entry (RN 0.88 New Architecture)
+├── src/          # Screens, tactile chat bubbles, terminal controls, i18n, state store
+├── specs/        # TurboModule & Fabric component specs
+├── native/       # iOS Swift & ObjC++ native modules (GridCanvas, mTLS Transport, Keychain, Haptics)
+├── ios/          # Xcode project, Info.plist, LaunchScreen, AppIcon
+├── scripts/      # Client unit & Jest regression suites
+└── docs/         # Architecture & iteration design notes
+```
+
+---
+
+## Quick Start
+
+### 1. Start the Mac CLI (`pokerex-cli`)
+
+Install and start the companion service on your Mac from **[horseson2018/pokerex-cli](https://github.com/horseson2018/pokerex-cli)**:
+
+```bash
+git clone https://github.com/horseson2018/pokerex-cli.git
+cd pokerex-cli
+npm install && npm link
+pokerex start
+pokerex pair
+```
+
+### 2. Build & Install the iOS App
+
+Prerequisites: macOS with **Node.js >= 24**, **Xcode**, and **CocoaPods**.
+
+```bash
+npm install
+cd ios && pod install && cd ..
+```
+
+Open `ios/PaneFerryRN.xcworkspace` in Xcode, select your Development Team and connected iPhone (or Simulator), and build & run (`Release` or `Debug`).
+
+> Note: Existing pairings and Keychain credentials are keyed to bundle identifier `app.paneferry.rn`.
+
+---
+
+## Verification
+
+```bash
+npm test                    # TypeScript, ESLint (0 warnings), Prettier, history, outbox & Jest suites
+```
+
+---
+
+## 简体中文
+
+**Pokerex** 是面向 **Mac Rex** 的 iPhone 移动端伴侣应用，通过双向 TLS（局域网直连或中继）让你在手机上流畅查看与操作 Mac 本机的终端及 AI 编程代理（**Codex**、**Claude Code**、**agy**）。
+
+> **Mac 端配套 CLI** 已拆分为独立仓库：**[horseson2018/pokerex-cli](https://github.com/horseson2018/pokerex-cli)**。
+
+### 快速开始
+
+1. 在 Mac 上安装并启动配套 CLI（详见 [pokerex-cli](https://github.com/horseson2018/pokerex-cli)）：
+   ```bash
+   git clone https://github.com/horseson2018/pokerex-cli.git
+   cd pokerex-cli && npm install && npm link
+   pokerex start && pokerex pair
+   ```
+2. 在本仓库构建并安装 iOS App：
+   ```bash
+   npm install && (cd ios && pod install)
+   ```
+   使用 Xcode 打开 `ios/PaneFerryRN.xcworkspace`，选择签名 Team 与你的 iPhone 编译安装即可。

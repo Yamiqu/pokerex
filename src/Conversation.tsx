@@ -1,0 +1,944 @@
+import {dictionaries, formatLocale, localizeError, localizeMessage, t, useI18n} from './i18n';
+import React, {memo, useContext, useEffect, useMemo, useRef, useState} from 'react';
+import {Linking, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import Native from '../specs/NativeFerry';
+import type {RowBox} from './reading';
+import {useChatPosition} from './useChatPosition';
+import type {Approval, Detail, Item, ScreenPrompt, Turn} from './types';
+import {
+  bubblePosition,
+  ChatBubble,
+  ChatReduceMotion,
+  UserBubble,
+  type BubblePosition,
+} from './ChatBubble';
+import {useReduceMotion} from './NavStack';
+import type {LocalMessage} from './outbox';
+import {useTheme} from './theme';
+import {Button, Field, IconButton, SymbolIcon, s} from './ui';
+
+import {phone} from './store';
+import {extractPreviewUrls} from './SlashMenu';
+
+import {MessageActions, useMessageMenu} from './MessageMenu';
+
+interface Run {
+  text: string;
+  bold: boolean;
+  italic: boolean;
+  code: boolean;
+  link: string;
+}
+interface Block {
+  id: number;
+  kind: 'p' | 'h' | 'code' | 'hr';
+  level?: number;
+  language?: string;
+  body?: string;
+  marker: string;
+  quote: number;
+  depth: number;
+  runs?: Run[];
+}
+const markdownCache = new Map<string, Block[]>();
+const plain = (text: string) =>
+  !!text && !/^\s/.test(text) && !/[\n\r!-/\x3a-\x40\x5b-`{-~]/.test(text);
+const Markdown = memo(function MarkdownBody({text, menu}: {text: string; menu: () => void}) {
+  const {palette} = useTheme();
+  const [parsed, setParsed] = useState<{text: string; blocks: Block[]} | undefined>();
+  useEffect(() => {
+    if (plain(text) || markdownCache.has(text)) return;
+    let alive = true;
+    Native.markdown(text)
+      .then((raw) => {
+        if (!alive) return;
+        const blocks = JSON.parse(raw) as Block[];
+        if (markdownCache.size >= 120)
+          markdownCache.delete(markdownCache.keys().next().value as string);
+        markdownCache.set(text, blocks);
+        setParsed({text, blocks});
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [text]);
+  const blocks = markdownCache.get(text) ?? (parsed?.text === text ? parsed.blocks : undefined);
+  if (!blocks)
+    return (
+      <Text onLongPress={menu} style={[s.text, {color: palette.ink}]}>
+        {text}
+      </Text>
+    );
+  return (
+    <>
+      {blocks.map((b, i) => (
+        <View
+          key={b.id + '-' + i}
+          style={{
+            marginVertical: 3,
+            marginLeft: Math.min(b.depth, 4) * 8,
+            borderLeftWidth: b.quote ? 3 : 0,
+            borderColor: palette.hair,
+            paddingLeft: b.quote ? 9 : 0,
+          }}
+        >
+          {b.kind === 'code' ? (
+            <CodeBlock menu={menu} language={b.language} body={b.body || ''} />
+          ) : b.kind === 'hr' ? (
+            <View style={{height: StyleSheet.hairlineWidth, backgroundColor: palette.hair}} />
+          ) : (
+            <Text
+              onLongPress={menu}
+              accessibilityRole={b.kind === 'h' ? 'header' : undefined}
+              style={[
+                b.kind === 'h' ? [styles.heading, {fontSize: b.level === 1 ? 24 : 19}] : s.text,
+                {color: palette.ink},
+              ]}
+            >
+              {b.marker ? b.marker + '  ' : ''}
+              {b.runs?.map((r, n) => (
+                <Text
+                  key={n}
+                  onPress={
+                    /^https?:\/\//.test(r.link)
+                      ? () => Linking.openURL(r.link).catch(() => {})
+                      : undefined
+                  }
+                  style={{
+                    fontWeight: r.bold ? '700' : undefined,
+                    fontStyle: r.italic ? 'italic' : undefined,
+                    fontFamily: r.code ? 'Menlo' : undefined,
+                    color: r.link ? palette.ink : undefined,
+                    textDecorationLine: r.link ? 'underline' : undefined,
+                  }}
+                >
+                  {r.text}
+                </Text>
+              ))}
+            </Text>
+          )}
+        </View>
+      ))}
+    </>
+  );
+});
+function CodeBlock({language, body, menu}: {language?: string; body: string; menu: () => void}) {
+  useI18n();
+  const {palette} = useTheme();
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  return (
+    <View style={[styles.codeCard, palette.chatCode]}>
+      <View style={s.between}>
+        <Text onLongPress={menu} style={[styles.language, {color: palette.secondary}]}>
+          {language || t('code')}
+        </Text>
+        <IconButton
+          icon={copied ? 'checkmark' : 'doc.on.doc'}
+          size={28}
+          label={copied ? t('copied') : t('copyCode')}
+          onPress={() => {
+            Native.copy(body);
+            setCopied(true);
+            clearTimeout(timer.current);
+            timer.current = setTimeout(() => setCopied(false), 1300);
+          }}
+        />
+      </View>
+      <ScrollView
+        testID="chat.code.scroll"
+        horizontal
+        directionalLockEnabled
+        nestedScrollEnabled
+        alwaysBounceHorizontal={false}
+        style={styles.codeViewport}
+        showsHorizontalScrollIndicator={false}
+      >
+        <Text onLongPress={menu} style={[styles.mono, {color: palette.ink}]}>
+          {body}
+        </Text>
+      </ScrollView>
+    </View>
+  );
+}
+const isAssistant = (item?: Item) =>
+  item?.type === 'agentMessage' || item?.type === '历史索引 · Agent';
+const isUser = (item?: Item) =>
+  item?.type === 'userMessage' || item?.type === 'localImage' || item?.type === '历史索引 · 用户';
+const isVisibleItem = (item: Item) => !isAssistant(item) || !!item.text?.trim();
+
+type ReplyIdentity = {turn: string; id: string};
+export const replyKey = ({turn, id}: ReplyIdentity) => JSON.stringify([turn, id]);
+export function replyIdentities({turns, preview}: Pick<Detail, 'turns' | 'preview'>) {
+  const replies = turns.flatMap((turn) =>
+    turn.items.flatMap((item) =>
+      isAssistant(item) && item.text?.trim() ? [{turn: turn.id, id: item.id, text: item.text}] : [],
+    ),
+  );
+  if (preview?.text.trim()) replies.push(preview);
+  return replies;
+}
+
+function toolKind(item: Item): {icon: string; group: string; short: string} {
+  const kind = item.type.toLowerCase();
+  const firstLine = (item.text || '').split('\n')[0].trim();
+  const base = firstLine.includes('/') ? firstLine.split('/').pop() || firstLine : firstLine;
+  if (item.files?.length || /edit|write|filechange|patch/.test(kind)) {
+    return {
+      icon: 'pencil',
+      group: t('editFiles'),
+      short: item.files?.length
+        ? t('editFileCount', {count: item.files.length})
+        : t('editFileNamed', {name: base || item.type}),
+    };
+  }
+  if (/read|view|grep|glob|find|list|search/.test(kind)) {
+    return {
+      icon: 'doc.text',
+      group: t('readFiles'),
+      short: t('readFileNamed', {name: base || item.type}),
+    };
+  }
+  if (/command|bash|exec|shell|run_command/.test(kind)) {
+    return {
+      icon: 'terminal',
+      group: t('command'),
+      short: firstLine ? t('commandNamed', {name: firstLine}) : t('runCommand'),
+    };
+  }
+  return {
+    icon: 'wrench.and.screwdriver',
+    group: t('tools'),
+    short: firstLine && firstLine !== item.type ? `${item.type} · ${firstLine}` : item.type,
+  };
+}
+function ToolDetailBody({item}: {item: Item}) {
+  useI18n();
+  const {palette} = useTheme();
+  const files = item.files || [];
+  const mono = [styles.mono, {color: palette.ink}];
+  return (
+    <>
+      {!!item.text && (
+        <Text selectable style={mono}>
+          {item.text}
+        </Text>
+      )}
+      {!!item.output && (
+        <Text selectable style={mono}>
+          {item.output}
+        </Text>
+      )}
+      {item.exitCode != null && (
+        <Text style={[styles.caption, {color: palette.secondary}]}>
+          {t('exitCode', {code: item.exitCode})}
+        </Text>
+      )}
+      {files.map((f) => (
+        <View key={f.path} style={{gap: 4}}>
+          <Text selectable style={[styles.byline, {color: palette.ink}]}>
+            {f.path}
+          </Text>
+          {!!f.diff && (
+            <Text selectable style={mono}>
+              {f.diff}
+            </Text>
+          )}
+        </View>
+      ))}
+    </>
+  );
+}
+const toolFailed = (item: Item) =>
+  item.status === 'failed' || (item.exitCode != null && item.exitCode !== 0);
+
+function toolFailure(count: number) {
+  if (count === 0) return '';
+  return ' · ' + (count === 1 ? t('failedOneStep') : t('failedSteps', {count}));
+}
+
+function ToolFailure({label, color}: {label: string; color: string}) {
+  return label ? <Text style={[styles.toolFailure, {color}]}>{label}</Text> : null;
+}
+
+function ToolDisclosure({
+  summary,
+  icon = 'terminal',
+  failed = false,
+  children,
+}: {
+  summary: string;
+  icon?: string;
+  failed?: boolean;
+  children: React.ReactNode;
+}) {
+  useI18n();
+  const {palette} = useTheme();
+  const [open, setOpen] = useState(false);
+  const failure = toolFailure(failed ? 1 : 0);
+  return (
+    <View style={[styles.tool, !open && styles.closedTool, {backgroundColor: palette.fillSoft}]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{expanded: open}}
+        accessibilityLabel={t(open ? 'collapseSummary' : 'expandSummary', {
+          summary: summary + failure,
+        })}
+        onPress={() => setOpen(!open)}
+        style={({pressed}) => [styles.toolToggle, pressed && {opacity: 0.65}]}
+      >
+        <SymbolIcon name={icon} size={13} color={palette.muted} />
+        <Text numberOfLines={1} style={[styles.toolTitle, {color: palette.secondary}]}>
+          {summary}
+        </Text>
+        <ToolFailure label={failure} color={palette.muted} />
+        <SymbolIcon
+          name={open ? 'chevron.down' : 'chevron.right'}
+          size={10}
+          weight="semibold"
+          color={palette.muted}
+        />
+      </Pressable>
+      {open && <View style={styles.toolOutput}>{children}</View>}
+    </View>
+  );
+}
+const ToolGroup = memo(
+  function ToolGroupBody({items}: {items: Item[]}) {
+    useI18n();
+    const {palette} = useTheme();
+    const [open, setOpen] = useState(false);
+    const [expandedId, setExpandedId] = useState<string | null>(null);
+    if (items.length === 1) {
+      const only = items[0];
+      const info = toolKind(only);
+      return (
+        <ToolDisclosure summary={info.short} icon={info.icon} failed={toolFailed(only)}>
+          <ToolDetailBody item={only} />
+        </ToolDisclosure>
+      );
+    }
+    const counts = new Map<string, number>();
+    let failedCount = 0;
+    let running = false;
+    for (const item of items) {
+      const k = toolKind(item).group;
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+      if (toolFailed(item)) failedCount++;
+      if (/^(in_?progress|running)$/i.test(item.status || '')) running = true;
+    }
+    const breakdown = [...counts.entries()].map(([k, n]) => `${k} ${n}`).join(' · ');
+    const summary =
+      t(running ? 'runningSteps' : 'completedSteps', {count: items.length}) +
+      (breakdown ? ` · ${breakdown}` : '');
+    const failure = toolFailure(failedCount);
+    return (
+      <View style={[styles.tool, !open && styles.closedTool, {backgroundColor: palette.fillSoft}]}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{expanded: open}}
+          accessibilityLabel={t(open ? 'collapseSummary' : 'expandSummary', {
+            summary: summary + failure,
+          })}
+          onPress={() => setOpen(!open)}
+          style={({pressed}) => [styles.toolToggle, pressed && {opacity: 0.65}]}
+        >
+          <SymbolIcon name="bolt.fill" size={12} color={palette.muted} />
+          <Text numberOfLines={1} style={[styles.toolTitle, {color: palette.secondary}]}>
+            {summary}
+          </Text>
+          <ToolFailure label={failure} color={palette.muted} />
+          <SymbolIcon
+            name={open ? 'chevron.down' : 'chevron.right'}
+            size={10}
+            weight="semibold"
+            color={palette.muted}
+          />
+        </Pressable>
+        {open && (
+          <View style={[styles.groupList, {borderTopColor: palette.hair}]}>
+            {items.map((item, idx) => {
+              const info = toolKind(item);
+              const itemFailure = toolFailure(toolFailed(item) ? 1 : 0);
+              const itemOpen = expandedId === item.id;
+              return (
+                <View
+                  key={item.id}
+                  style={
+                    idx > 0
+                      ? {borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: palette.hair}
+                      : undefined
+                  }
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{expanded: itemOpen}}
+                    accessibilityLabel={t(itemOpen ? 'collapseSummary' : 'expandSummary', {
+                      summary: info.short + itemFailure,
+                    })}
+                    onPress={() => setExpandedId(itemOpen ? null : item.id)}
+                    style={({pressed}) => [styles.groupRow, pressed && {opacity: 0.65}]}
+                  >
+                    <SymbolIcon name={info.icon} size={12} color={palette.muted} />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.groupRowText, {color: palette.secondary}]}
+                    >
+                      {info.short}
+                    </Text>
+                    <ToolFailure label={itemFailure} color={palette.muted} />
+                    <SymbolIcon
+                      name={itemOpen ? 'chevron.down' : 'chevron.right'}
+                      size={9}
+                      color={palette.muted}
+                    />
+                  </Pressable>
+                  {itemOpen && (
+                    <View style={styles.toolOutput}>
+                      <ToolDetailBody item={item} />
+                    </View>
+                  )}
+                </View>
+              );
+            })}
+          </View>
+        )}
+      </View>
+    );
+  },
+  (a, b) =>
+    a.items.length === b.items.length &&
+    a.items.every(
+      (item, i) => item === b.items[i] || JSON.stringify(item) === JSON.stringify(b.items[i]),
+    ),
+);
+
+function UserText({text}: {text: string}) {
+  useI18n();
+  const {palette} = useTheme();
+  const body = [s.text, {color: palette.chatUserInk}];
+  if (!text.includes('[图片]')) return <Text style={body}>{text}</Text>;
+  return (
+    <View style={styles.userParts}>
+      {text.split(/(\[图片\])/).map((part, i) =>
+        part === '[图片]' ? (
+          <View key={i} style={styles.imageTag}>
+            <Text style={[styles.imageLabel, {color: palette.chatUserInk}]}>[{t('photo')}]</Text>
+          </View>
+        ) : part ? (
+          <Text key={i} style={body}>
+            {part}
+          </Text>
+        ) : null,
+      )}
+    </View>
+  );
+}
+
+const ChatItem = memo(
+  function ItemBody({
+    item,
+    position,
+    enter,
+  }: {
+    item: Item;
+    position: BubblePosition;
+    enter: boolean;
+  }) {
+    useI18n();
+    const {macHost} = useContext(MessageActions);
+    const text =
+      item.type === 'localImage' && !item.text?.includes('[图片]')
+        ? ['[图片]', item.text].filter(Boolean).join(' ')
+        : item.text ?? '';
+    const menu = useMessageMenu(text);
+    if (isAssistant(item))
+      return (
+        <ChatBubble side="assistant" enter={enter} backgroundMenu={menu}>
+          <Markdown text={text} menu={menu} />
+          {extractPreviewUrls(text, macHost).map((url) => (
+            <Button
+              compact
+              key={url}
+              label={t('previewUrl', {url})}
+              onPress={() => Linking.openURL(url).catch((e) => phone.report(e))}
+            />
+          ))}
+        </ChatBubble>
+      );
+    return (
+      <UserBubble menu={menu} position={position}>
+        <UserText text={text} />
+      </UserBubble>
+    );
+  },
+  (a, b) =>
+    a.position === b.position &&
+    a.enter === b.enter &&
+    (a.item === b.item || JSON.stringify(a.item) === JSON.stringify(b.item)),
+);
+
+export function StreamReply({text, enter}: {text: string; enter: boolean}) {
+  const {t: translate} = useI18n();
+  const {palette} = useTheme();
+  const menu = useMessageMenu(text);
+  return (
+    <ChatBubble side="assistant" enter={enter} backgroundMenu={menu}>
+      <Text
+        selectable
+        onLongPress={menu}
+        accessibilityLabel={translate('originalSessionRunning')}
+        style={[s.text, {color: palette.ink}]}
+      >
+        {text}
+      </Text>
+    </ChatBubble>
+  );
+}
+
+type TurnSegment =
+  | {kind: 'message'; key: string; item: Item}
+  | {kind: 'tools'; key: string; items: Item[]};
+function segmentTurnItems(items: Item[]): TurnSegment[] {
+  const out: TurnSegment[] = [];
+  for (const item of items) {
+    if (!isVisibleItem(item)) continue;
+    if (isUser(item) || isAssistant(item)) {
+      out.push({kind: 'message', key: item.id, item});
+    } else {
+      const prev = out.at(-1);
+      if (prev?.kind === 'tools') prev.items.push(item);
+      else out.push({kind: 'tools', key: 'tools:' + item.id, items: [item]});
+    }
+  }
+  return out;
+}
+function userSegment(segment?: TurnSegment) {
+  return segment?.kind === 'message' && isUser(segment.item);
+}
+function hasTurnEnd(turn: Turn): turn is Turn & {endedAt: number} {
+  return (
+    typeof turn.endedAt === 'number' &&
+    turn.endedAt > 0 &&
+    turn.endedAt <= 8.64e15 &&
+    !/^(in_?progress|running|pending)$/i.test(turn.status ?? '')
+  );
+}
+
+function turnEndLabel(endedAt: number) {
+  const date = new Date(endedAt);
+  const locale = formatLocale();
+  const time = date.toLocaleTimeString(locale, {
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  });
+  if (date.toDateString() === new Date().toDateString()) return time;
+  const day = new Intl.DateTimeFormat(locale, {month: '2-digit', day: '2-digit'})
+    .formatToParts(date)
+    .filter(({type}) => type === 'month' || type === 'day')
+    .map(({value}) => value)
+    .join('-');
+  return day + ' ' + time;
+}
+
+function endsInUser(turn?: Turn) {
+  return (
+    !!turn &&
+    !turn.diff &&
+    !turn.error &&
+    !hasTurnEnd(turn) &&
+    isUser(turn.items.filter(isVisibleItem).at(-1))
+  );
+}
+const TurnRow = memo(
+  function TurnBody({
+    turn,
+    measure,
+    previousUser,
+    nextUser,
+    spaced,
+    enteringId,
+  }: {
+    turn: Turn;
+    measure: (id: string, box: RowBox) => void;
+    previousUser: boolean;
+    nextUser: boolean;
+    spaced: boolean;
+    enteringId?: string;
+  }) {
+    useI18n();
+    const {palette} = useTheme();
+    const segments = segmentTurnItems(turn.items);
+    return (
+      <View
+        collapsable={false}
+        onLayout={(e) => measure(turn.id, e.nativeEvent.layout)}
+        style={
+          spaced && (previousUser && userSegment(segments[0]) ? styles.tightGap : styles.messageGap)
+        }
+      >
+        {segments.map((seg, i) => {
+          const previous = i === 0 ? previousUser : userSegment(segments[i - 1]);
+          const next = i === segments.length - 1 ? nextUser : userSegment(segments[i + 1]);
+          return (
+            <View
+              key={seg.key}
+              style={i > 0 && (previous && userSegment(seg) ? styles.tightGap : styles.messageGap)}
+            >
+              {seg.kind === 'message' ? (
+                <ChatItem
+                  item={seg.item}
+                  position={bubblePosition(previous, next)}
+                  enter={enteringId === seg.item.id}
+                />
+              ) : (
+                <ToolGroup items={seg.items} />
+              )}
+            </View>
+          );
+        })}
+        {!!turn.diff && (
+          <View style={segments.length > 0 && styles.messageGap}>
+            <ToolDisclosure summary={t('turnPatch')} icon="pencil">
+              <Text selectable style={[styles.mono, {color: palette.ink}]}>
+                {turn.diff}
+              </Text>
+            </ToolDisclosure>
+          </View>
+        )}
+        {!!turn.error && (
+          <Text
+            style={[
+              s.error,
+              {color: palette.danger},
+              (!!turn.diff || segments.length > 0) && styles.messageGap,
+            ]}
+          >
+            {localizeError(turn.error)}
+          </Text>
+        )}
+        {hasTurnEnd(turn) && (
+          <Text testID="chat.turn.endedAt" style={[styles.turnEnd, {color: palette.muted}]}>
+            {turnEndLabel(turn.endedAt)}
+          </Text>
+        )}
+      </View>
+    );
+  },
+  (a, b) =>
+    a.measure === b.measure &&
+    a.previousUser === b.previousUser &&
+    a.nextUser === b.nextUser &&
+    a.spaced === b.spaced &&
+    a.enteringId === b.enteringId &&
+    (a.turn === b.turn || JSON.stringify(a.turn) === JSON.stringify(b.turn)),
+);
+export const decideLabel = (c: string) =>
+  ({
+    accept: t('allow'),
+    decline: t('deny'),
+    cancel: t('cancel'),
+    acceptForSession: t('allowForSession'),
+  }[c] ?? c);
+export function RequestCard({
+  request: q,
+  enabled,
+  answer,
+  terminal,
+}: {
+  request: Approval | ScreenPrompt;
+  enabled: boolean;
+  answer: (args: Record<string, unknown>) => void;
+  terminal: () => void;
+}) {
+  useI18n();
+  const {palette} = useTheme();
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const screenPrompt = 'frameID' in q;
+  const title = screenPrompt
+    ? q.title === dictionaries.zh.terminalConfirmation
+      ? t('terminalConfirmation')
+      : q.title
+    : localizeMessage(q.title);
+  const preview = screenPrompt ? q.summary : localizeMessage(q.text);
+  return (
+    <View style={[styles.request, {backgroundColor: palette.card, borderColor: palette.hair}]}>
+      <View style={styles.requestTitle}>
+        <SymbolIcon name="exclamationmark.triangle.fill" size={17} color={palette.warn} />
+        <Text style={[s.label, s.grow, {color: palette.ink}]}>{title}</Text>
+      </View>
+      {!!preview && (
+        <View style={[styles.preview, {backgroundColor: palette.fillSoft}]}>
+          <Text selectable style={[styles.mono, {color: palette.ink}]}>
+            {preview}
+          </Text>
+        </View>
+      )}
+      {screenPrompt ? (
+        <View style={styles.choices}>
+          {q.options.map((o) => (
+            <Button
+              compact
+              key={o.key + o.label}
+              label={
+                q.kind === 'yesNo' && (o.key === 'y' || o.key === 'n')
+                  ? t(o.key === 'y' ? 'terminalYes' : 'terminalNo')
+                  : o.label
+              }
+              primary={o.primary}
+              disabled={!enabled}
+              onPress={() => answer({frameID: q.frameID, key: o.key, text: o.text})}
+            />
+          ))}
+        </View>
+      ) : q.questions?.length ? (
+        <>
+          {q.questions.map((question) => (
+            <View key={question.id} style={{gap: 6}}>
+              <Text style={[s.label, {color: palette.ink}]}>{question.question}</Text>
+              {question.options?.map((o) => (
+                <Button
+                  key={o.label}
+                  label={(answers[question.id] === o.label ? '✓ ' : '') + o.label}
+                  disabled={!enabled}
+                  onPress={() => setAnswers((current) => ({...current, [question.id]: o.label}))}
+                />
+              ))}
+              {question.isOther && (
+                <Field
+                  placeholder={t('typeAnswer')}
+                  value={answers[question.id] || ''}
+                  editable={enabled}
+                  onChangeText={(value) =>
+                    setAnswers((current) => ({...current, [question.id]: value}))
+                  }
+                />
+              )}
+            </View>
+          ))}
+          <Button
+            primary
+            label={t('submitAnswer')}
+            disabled={!enabled || q.questions.some((x) => !answers[x.id])}
+            onPress={() => answer({request: q.id, answers})}
+          />
+        </>
+      ) : q.choices.length ? (
+        <View style={styles.choices}>
+          {q.choices.map((c) => (
+            <Button
+              compact
+              key={c}
+              primary={c === 'accept'}
+              label={decideLabel(c)}
+              id={'approval.' + c}
+              disabled={!enabled}
+              onPress={() => answer({request: q.id, decision: c})}
+            />
+          ))}
+        </View>
+      ) : (
+        <Button label={t('handleInTerminal')} onPress={terminal} />
+      )}
+    </View>
+  );
+}
+
+export function Timeline({
+  mac,
+  storageKey,
+  turns,
+  activity,
+  older,
+  canLoad,
+  focused,
+  requests,
+  pending,
+  enteringReply,
+  children,
+}: {
+  mac: string;
+  storageKey: string;
+  turns: Turn[];
+  activity: string;
+  older: () => void;
+  canLoad: boolean;
+  focused: boolean;
+  requests: React.ReactNode;
+  pending?: {
+    messages: LocalMessage[];
+    render: (message: LocalMessage, position: BubblePosition) => React.ReactNode;
+  };
+  enteringReply?: ReplyIdentity;
+  children?: React.ReactNode;
+}) {
+  useI18n();
+  const reduced = useReduceMotion();
+  const rows = useMemo(
+    () => turns.filter((turn) => turn.items.some(isVisibleItem) || turn.diff || turn.error),
+    [turns],
+  );
+  const tail = rows.at(-1);
+  const joinsPending = !requests && !!pending?.messages.length && endsInUser(tail);
+  const reading = useChatPosition(
+    mac,
+    storageKey,
+    focused,
+    (tail ? JSON.stringify(tail) : '') + activity,
+  );
+  return (
+    <ChatReduceMotion.Provider value={reduced}>
+      <View style={s.grow}>
+        <ScrollView
+          ref={reading.scroll}
+          testID="chat.timeline"
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
+          scrollEventThrottle={16}
+          maintainVisibleContentPosition={{minIndexForVisible: 1}}
+          onLayout={reading.restore}
+          onScrollBeginDrag={reading.begin}
+          onScroll={reading.observe}
+          onScrollEndDrag={reading.end}
+          onMomentumScrollBegin={reading.begin}
+          onMomentumScrollEnd={reading.end}
+          onContentSizeChange={reading.restore}
+          contentContainerStyle={styles.timelineContent}
+        >
+          <View collapsable={false}>
+            {canLoad && <Button label={t('loadEarlierMessages')} onPress={older} />}
+          </View>
+          {rows.map((turn, i) => (
+            <TurnRow
+              key={turn.id}
+              turn={turn}
+              measure={reading.measure}
+              previousUser={endsInUser(rows[i - 1])}
+              nextUser={
+                endsInUser(turn) &&
+                (i === rows.length - 1
+                  ? joinsPending
+                  : isUser(rows[i + 1].items.find(isVisibleItem)))
+              }
+              spaced={i > 0 || canLoad}
+              enteringId={enteringReply?.turn === turn.id ? enteringReply.id : undefined}
+            />
+          ))}
+          {requests && (
+            <View style={[styles.requests, (rows.length > 0 || canLoad) && styles.messageGap]}>
+              {requests}
+            </View>
+          )}
+          {pending?.messages.map((message, i) => (
+            <View
+              key={message.id}
+              style={
+                i > 0 || joinsPending
+                  ? styles.tightGap
+                  : (rows.length > 0 || !!requests || canLoad) && styles.messageGap
+              }
+            >
+              {pending.render(
+                message,
+                bubblePosition(i > 0 || joinsPending, i + 1 < pending.messages.length),
+              )}
+            </View>
+          ))}
+          {children && (
+            <View
+              style={[
+                (rows.length > 0 || !!pending?.messages.length || !!requests) && styles.messageGap,
+                styles.activity,
+              ]}
+            >
+              {children}
+            </View>
+          )}
+        </ScrollView>
+        {(reading.away || reading.unread) && (
+          <View style={styles.latest}>
+            <IconButton
+              id="chat.latest"
+              icon="arrow.down"
+              primary
+              size={38}
+              badge={reading.unread}
+              label={reading.unread ? t('newMessagesJumpToLatest') : t('jumpToLatest')}
+              onPress={reading.latest}
+            />
+          </View>
+        )}
+      </View>
+    </ChatReduceMotion.Provider>
+  );
+}
+
+const styles = StyleSheet.create({
+  latest: {
+    position: 'absolute',
+    right: 14,
+    bottom: 10,
+    shadowOpacity: 0.15,
+    shadowRadius: 5,
+    shadowOffset: {width: 0, height: 2},
+  },
+  codeViewport: {width: '100%', flexGrow: 0},
+  codeCard: {
+    width: '100%',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 14,
+    paddingHorizontal: 10,
+    paddingTop: 6,
+    paddingBottom: 10,
+    gap: 6,
+  },
+  language: {fontFamily: 'Menlo', fontSize: 12},
+  mono: {fontFamily: 'Menlo', fontSize: 13, lineHeight: 19},
+  heading: {fontWeight: '700', marginTop: 5},
+  tool: {borderRadius: 14, maxWidth: '100%', overflow: 'hidden'},
+  closedTool: {alignSelf: 'flex-start', borderRadius: 15},
+  toolToggle: {
+    minHeight: 30,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  toolTitle: {fontSize: 12.5, fontWeight: '500', flexShrink: 1},
+  toolFailure: {fontSize: 11},
+  toolOutput: {paddingHorizontal: 10, paddingBottom: 10, gap: 6},
+  groupList: {borderTopWidth: StyleSheet.hairlineWidth},
+  groupRow: {
+    minHeight: 30,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  groupRowText: {fontSize: 12.5, flex: 1},
+  timelineContent: {paddingHorizontal: 16, paddingVertical: 12},
+  messageGap: {marginTop: 12},
+  tightGap: {marginTop: 4},
+  turnEnd: {alignSelf: 'center', fontSize: 11, marginTop: 6, fontVariant: ['tabular-nums']},
+  requests: {gap: 10},
+  activity: {gap: 8},
+  byline: {fontWeight: '600', fontSize: 14},
+  userParts: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center'},
+  imageTag: {
+    borderRadius: 10,
+    paddingVertical: 1,
+    paddingHorizontal: 7,
+    backgroundColor: 'rgba(255,255,255,0.14)',
+  },
+  imageLabel: {fontSize: 12, lineHeight: 18, fontWeight: '600'},
+  caption: {fontSize: 12},
+  request: {borderRadius: 16, padding: 14, borderWidth: StyleSheet.hairlineWidth, gap: 10},
+  requestTitle: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  preview: {borderRadius: 10, padding: 10},
+  choices: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 8},
+});

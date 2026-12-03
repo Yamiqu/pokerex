@@ -1,0 +1,292 @@
+import React from 'react';
+import {act, create} from 'react-test-renderer';
+import {Sessions, Panes} from '../src/Pages';
+import {Row} from '../src/ui';
+import {phone} from '../src/store';
+import {key} from '../src/types';
+import {t} from '../src/i18n';
+import App from '../App';
+import {NavStack} from '../src/NavStack';
+
+jest.mock('../specs/NativeFerry', () => ({
+  store: jest.fn(async () => true),
+  haptic: jest.fn(),
+  transition: jest.fn(),
+}));
+jest.mock('react-native-safe-area-context', () => {
+  const {View} = require('react-native');
+  return {SafeAreaProvider: View, SafeAreaView: View};
+});
+
+const pane = (id, window, project = '') => ({
+  id,
+  window,
+  name: id,
+  tab: '同名标签',
+  project,
+  requests: [],
+});
+
+const sessions = [
+  {
+    id: 'a',
+    name: 'A',
+    blocks: [
+      {...pane('one', 'x', 'proj-z'), updatedAt: Date.now(), preview: 'Latest terminal output'},
+      pane('two', 'y', 'proj-a'),
+      pane('three', 'x', 'proj-z'),
+    ],
+  },
+  {id: 'b', name: 'B', blocks: [pane('four', 'x', 'proj-m')]},
+  {id: 'empty', name: 'Empty', blocks: []},
+];
+
+test('a detail opened inline has the expanded sessions screen immediately underneath', async () => {
+  const mac = 'navigation';
+  const initialize = jest.spyOn(phone, 'initialize').mockResolvedValue();
+  const wasInitialized = phone.initialized;
+  phone.initialized = true;
+  let screen;
+  try {
+    await phone.set('devices', [{id: mac, name: 'Mac'}]);
+    await phone.set(key(mac, 'catalog'), {sessions, projects: []});
+    await act(async () => {
+      screen = create(<App />);
+    });
+    const stack = () => screen.root.findByType(NavStack).props.stack.map((e) => e.route.page);
+    const press = (testID) =>
+      act(async () => {
+        const node = screen.root
+          .findAllByProps({testID})
+          .filter((n) => typeof n.props.onPress === 'function')
+          .at(-1);
+        node.props.onPress();
+      });
+    await press('mac.' + mac);
+    await press('session.tabs.a');
+    await press('session.tab.a.x');
+    await press('session.pane.a.three');
+    expect(stack()).toEqual(['home', 'list', 'detail']);
+    await press('nav.back');
+    expect(stack()).toEqual(['home', 'list']);
+    await press('session.tab.a.y');
+    expect(stack()).toEqual(['home', 'list', 'detail']);
+  } finally {
+    await act(async () => {
+      screen?.unmount();
+    });
+    phone.initialized = wasInitialized;
+    initialize.mockRestore();
+  }
+});
+
+test('single panes open directly and multi-pane tabs disclose their panes in place', async () => {
+  const nav = jest.fn();
+  const catalogKey = key('mac', 'catalog');
+  await phone.set(catalogKey, {sessions, projects: []});
+  let screen;
+  await act(async () => {
+    screen = create(<Sessions mac="mac" nav={nav} />);
+  });
+  const button = (testID) =>
+    screen.root.findAllByProps({testID}).find((item) => typeof item.props.onPress === 'function');
+  const press = async (id) =>
+    act(async () => {
+      button(id).props.onPress();
+    });
+  const rows = () => screen.root.findAllByType(Row).map((row) => row.props.title);
+  try {
+    expect(rows()).toEqual(['A', 'B', 'Empty']);
+    const sessionRow = screen.root.findAllByType(Row).find((row) => row.props.id === 'session.a');
+    expect(sessionRow.props.preview).toBeUndefined();
+    expect(sessionRow.props.time).toBeTruthy();
+    expect(button('session.tabs.empty')).toBeUndefined();
+    expect(button('session.tabs.a').props.accessibilityState.expanded).toBe(false);
+    expect(button('session.tab.a.x')).toBeUndefined();
+    await press('session.tabs.a');
+    expect(button('session.tab.a.x').props.accessibilityLabel).toContain(
+      t('paneCount', {count: 2}),
+    );
+    expect(button('session.tab.a.y')).toBeDefined();
+    expect(button('session.tab.b.x')).toBeUndefined();
+    await press('session.tabs.b');
+    await press('session.tabs.a');
+    expect(button('session.tab.a.x')).toBeUndefined();
+    expect(button('session.tab.b.x')).toBeDefined();
+    expect(nav).not.toHaveBeenCalled();
+    await press('session.tabs.a');
+    await press('session.a');
+    const all = nav.mock.lastCall[0];
+    expect(all).toMatchObject({page: 'panes', session: 'a'});
+    nav.mockClear();
+    await press('session.tab.a.x');
+    expect(nav).not.toHaveBeenCalled();
+    expect(rows()).toEqual(['A', '同名标签', 'one', 'three', '同名标签', 'B', '同名标签', 'Empty']);
+    expect(button('session.tab.a.x').props.accessibilityState.expanded).toBe(true);
+    await press('session.pane.a.three');
+    expect(nav.mock.lastCall[0]).toMatchObject({
+      page: 'detail',
+      loc: {mac: 'mac', session: 'a', block: 'three'},
+    });
+    await press('session.tab.a.y');
+    expect(nav.mock.lastCall[0]).toMatchObject({page: 'detail', loc: {session: 'a', block: 'two'}});
+    await press('session.tab.b.x');
+    expect(nav.mock.lastCall[0]).toMatchObject({
+      page: 'detail',
+      loc: {session: 'b', block: 'four'},
+    });
+    await act(async () => {
+      screen.update(<Panes {...all} nav={nav} />);
+    });
+    expect(rows()).toEqual(['one', 'three', 'two']);
+    await act(async () => {
+      screen.update(<Sessions mac="mac" nav={nav} />);
+    });
+    expect(button('session.tabs.a').props.accessibilityState.expanded).toBe(true);
+    expect(button('session.pane.a.three')).toBeDefined();
+    await press('session.tab.a.x');
+    expect(button('session.pane.a.three')).toBeUndefined();
+    await press('session.tab.a.x');
+    const remaining = {...pane('three', 'x'), stamp: 'new-stamp', run: 'run', thread: 'thread'};
+    await act(async () => {
+      await phone.set(catalogKey, {
+        sessions: [{...sessions[0], blocks: [remaining]}],
+        projects: [],
+      });
+    });
+    expect(button('session.pane.a.one')).toBeUndefined();
+    expect(button('session.tab.a.x').props.accessibilityLabel).toContain(t('onePane', {count: 1}));
+    await press('session.tab.a.x');
+    expect(nav.mock.lastCall[0]).toMatchObject({
+      page: 'detail',
+      loc: {session: 'a', block: 'three', stamp: 'new-stamp', run: 'run', thread: 'thread'},
+    });
+  } finally {
+    await act(async () => {
+      screen.unmount();
+    });
+  }
+});
+
+async function withPaneList(session, run) {
+  const mac = 'pane-creation';
+  const catalogKey = key(mac, 'catalog');
+  const setBlocks = (blocks) =>
+    phone.set(catalogKey, {sessions: [{...session, blocks}], projects: []});
+  const nav = jest.fn();
+  const rpc = jest.spyOn(phone, 'rpc');
+  const refresh = jest.spyOn(phone, 'refresh').mockResolvedValue();
+  await setBlocks(session.blocks);
+  phone.connections.set(mac, {ready: true});
+  let screen;
+  try {
+    await act(async () => {
+      screen = create(<Panes mac={mac} session={session.id} nav={nav} />);
+    });
+    const control = (testID, event = 'onPress') =>
+      screen.root
+        .findAllByProps({testID})
+        .filter((n) => typeof n.props[event] === 'function')
+        .at(-1);
+    const press = (testID) => act(async () => control(testID).props.onPress());
+    const name = (value) =>
+      act(async () => control('panes.create.name', 'onChangeText').props.onChangeText(value));
+    await run({control, press, name, rpc, refresh, setBlocks, nav});
+  } finally {
+    await act(async () => screen?.unmount());
+    phone.connections.delete(mac);
+    rpc.mockRestore();
+    refresh.mockRestore();
+  }
+}
+
+test('new window is available with one tab and switches to the returned window', async () => {
+  await withPaneList(sessions[1], async ({control, press, name, rpc, refresh, setBlocks, nav}) => {
+    const created = {...pane('created', 'new-window'), tab: 'Work'};
+    rpc.mockResolvedValue({window_id: created.window, block_ids: [created.id]});
+    refresh.mockImplementation(() => setBlocks([...sessions[1].blocks, created]));
+    expect(control('pane.chip.x')).toBeDefined();
+    expect(control('pane.chip.add').props.accessibilityLabel).toBe(t('newWindow'));
+    await press('pane.chip.add');
+    await name(' Work ');
+    await press('panes.create.program.codex');
+    await press('panes.create.submit');
+    expect(rpc).toHaveBeenCalledWith('pane-creation', 'rexNewWindow', {
+      session: 'b',
+      block: 'four',
+      label: 'Work',
+      command: 'codex',
+    });
+    expect(refresh).toHaveBeenCalledWith('pane-creation');
+    expect(control('pane.chip.new-window').props.accessibilityState.selected).toBe(true);
+    expect(control('panes.addPanel.x')).toBeUndefined();
+    expect(nav).not.toHaveBeenCalled();
+  });
+});
+
+test('panel creation keeps the form on failure and opens the resulting split after refresh', async () => {
+  await withPaneList(sessions[0], async ({control, press, name, rpc, refresh, setBlocks, nav}) => {
+    const created = {...pane('split', 'y'), stamp: 'new-stamp'};
+    rpc
+      .mockRejectedValueOnce(Error('Split failed'))
+      .mockResolvedValueOnce({block_ids: [created.id]});
+    refresh.mockImplementation(() => setBlocks([...sessions[0].blocks, created]));
+    await press('panes.addPanel.y');
+    await name('Review');
+    await press('tab.below');
+    await press('panes.create.program.claude');
+    await press('panes.create.submit');
+    expect(control('panes.create.name', 'onChangeText').props.value).toBe('Review');
+    expect(refresh).not.toHaveBeenCalled();
+    expect(nav).not.toHaveBeenCalled();
+    await press('panes.create.submit');
+    expect(rpc.mock.calls).toEqual(
+      Array.from({length: 2}, () => [
+        'pane-creation',
+        'rexSplitPane',
+        {
+          session: 'a',
+          block: 'two',
+          direction: 'below',
+          label: 'Review',
+          command: 'claude',
+        },
+      ]),
+    );
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(control('panes.create.submit')).toBeUndefined();
+    expect(nav).toHaveBeenCalledWith(
+      {
+        page: 'detail',
+        loc: expect.objectContaining({session: 'a', block: 'split', stamp: 'new-stamp'}),
+      },
+      false,
+    );
+  });
+});
+
+test.each([
+  ['pane.chip.add', 'rexNewWindow', {}],
+  ['panes.addPanel.empty', 'rexSplitPane', {direction: 'right'}],
+])('empty sessions can create a first pane through %s', async (button, kind, extra) => {
+  await withPaneList(sessions[2], async ({press, rpc, refresh, nav}) => {
+    rpc.mockResolvedValue({window_id: 'first-window', block_ids: ['first-pane']});
+    await press(button);
+    await press('panes.create.submit');
+    expect(rpc).toHaveBeenCalledWith('pane-creation', kind, {
+      session: 'empty',
+      block: undefined,
+      label: '',
+      command: undefined,
+      ...extra,
+    });
+    expect(refresh).toHaveBeenCalledWith('pane-creation');
+    expect(nav).toHaveBeenCalledWith(
+      {
+        page: 'detail',
+        loc: expect.objectContaining({session: 'empty', block: 'first-pane'}),
+      },
+      false,
+    );
+  });
+});

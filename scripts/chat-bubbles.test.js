@@ -1,0 +1,404 @@
+import React from 'react';
+import {act, create} from 'react-test-renderer';
+import {ActionSheetIOS, Animated, Linking, StyleSheet, Text} from 'react-native';
+import Native from '../specs/NativeFerry';
+import {ChatBubble, ChatReduceMotion} from '../src/ChatBubble';
+import {replyIdentities, StreamReply, Timeline} from '../src/Conversation';
+import {syncLanguage} from '../src/i18n';
+import {useReduceMotion} from '../src/NavStack';
+import {LocalBubble, ThinkingIndicator} from '../src/SendFeedback';
+import {SymbolIcon} from '../src/ui';
+import * as theme from '../src/theme';
+
+jest.mock('../specs/NativeFerry', () => ({
+  copy: jest.fn(),
+  markdown: jest.fn(),
+  store: jest.fn(async () => true),
+}));
+jest.mock('../src/NavStack', () => ({useReduceMotion: jest.fn()}));
+
+const noop = () => {};
+const user = (id) => ({id, type: 'userMessage', text: id});
+const ai = (id, text = id) => ({id, type: 'agentMessage', text});
+const turn = (id, ...items) => ({id, items});
+const hostWithID = (screen, id) =>
+  screen.root.findAll((node) => typeof node.type === 'string' && node.props?.testID === id);
+const timeline = (props) => (
+  <Timeline
+    mac="bubble-tests"
+    storageKey="bubble-tests"
+    focused
+    canLoad={false}
+    activity=""
+    older={noop}
+    requests={null}
+    {...props}
+  />
+);
+
+beforeEach(() => useReduceMotion.mockReturnValue(true));
+afterEach(() => {
+  jest.restoreAllMocks();
+  jest.useRealTimers();
+});
+
+test('ended turns show a locale-aware time while active or invalid turns have no footer', async () => {
+  jest.useFakeTimers();
+  jest.setSystemTime(new Date(2026, 11, 3, 18));
+  const previousDay = new Date(2026, 11, 2, 6, 5);
+  const today = new Date(2026, 11, 3, 9, 4);
+  const turns = [
+    {...turn('previous', ai('Earlier reply')), endedAt: previousDay.getTime()},
+    {...turn('today', ai('Completed reply')), status: 'completed', endedAt: today.getTime()},
+    {...turn('in-flight', user('Still running')), status: 'in_progress', endedAt: today.getTime()},
+    {...turn('invalid', user('Unknown time')), status: 'completed', endedAt: Infinity},
+    {...turn('missing', user('No time')), status: 'completed'},
+  ];
+  let screen;
+  const palette = theme.lightPalette;
+  jest.spyOn(theme, 'useTheme').mockReturnValue({palette, dark: false});
+  try {
+    await act(async () => {
+      syncLanguage('zh');
+      screen = create(timeline({turns}));
+    });
+    for (const locale of ['zh', 'en']) {
+      await act(async () => syncLanguage(locale));
+      const footers = hostWithID(screen, 'chat.turn.endedAt');
+      expect(footers.map(({props}) => props.children)).toEqual(['12-02 06:05', '09:04']);
+      for (const {props} of footers)
+        expect(StyleSheet.flatten(props.style)).toMatchObject({fontSize: 11, color: palette.muted});
+    }
+  } finally {
+    if (screen) await act(async () => screen.unmount());
+    syncLanguage('system');
+  }
+});
+
+test('tool failures keep collapsed and expanded controls neutral with secondary failure counts', async () => {
+  const palette = theme.lightPalette;
+  jest.spyOn(theme, 'useTheme').mockReturnValue({palette, dark: false});
+  const command = (id, fields) => ({id, type: 'commandExecution', text: id, ...fields});
+  const turns = [
+    turn('single', command('solo', {status: 'failed'})),
+    turn('group', command('first', {exitCode: 2}), command('second', {status: 'failed'})),
+  ];
+  let screen;
+  try {
+    await act(async () => {
+      syncLanguage('en');
+      screen = create(timeline({turns}));
+    });
+    const failureLabels = (label) =>
+      screen.root.findAllByType(Text).filter((node) => node.props.children === label);
+    const checkTone = () => {
+      for (const label of [...failureLabels(' · 1 failed'), ...failureLabels(' · 2 failed')])
+        expect(StyleSheet.flatten(label.props.style).color).toBe(palette.muted);
+      for (const icon of screen.root.findAllByType(SymbolIcon))
+        expect(icon.props.color).toBe(palette.muted);
+    };
+    expect(failureLabels(' · 1 failed')).toHaveLength(1);
+    expect(failureLabels(' · 2 failed')).toHaveLength(1);
+    checkTone();
+    const group = screen.root.findAll(
+      (node) =>
+        node.props?.accessibilityLabel?.includes('2 failed') &&
+        typeof node.props.onPress === 'function',
+    )[0];
+    await act(async () => group.props.onPress());
+    expect(failureLabels(' · 1 failed')).toHaveLength(3);
+    checkTone();
+  } finally {
+    if (screen) await act(async () => screen.unmount());
+    syncLanguage('system');
+  }
+});
+
+test('the five-by-five matrix stops its native loop and timer on all 40 remounts', async () => {
+  jest.useFakeTimers();
+  useReduceMotion.mockReturnValue(false);
+  const loops = [];
+  const timing = jest.spyOn(Animated, 'timing');
+  const timers = jest.spyOn(global, 'setInterval');
+  const clearTimer = jest.spyOn(global, 'clearInterval');
+  jest.spyOn(Animated, 'loop').mockImplementation(() => {
+    const loop = {start: jest.fn(), stop: jest.fn()};
+    loops.push(loop);
+    return loop;
+  });
+  for (let i = 0; i < 40; i++) {
+    let screen;
+    await act(async () => {
+      screen = create(<ThinkingIndicator since={Date.now()} />);
+    });
+    const dots = hostWithID(screen, 'chat.thinking.dot').map((node) =>
+      StyleSheet.flatten(node.props.style),
+    );
+    expect(dots).toHaveLength(25);
+    expect(new Set(dots.map(({left}) => left)).size).toBe(5);
+    expect(new Set(dots.map(({top}) => top)).size).toBe(5);
+    expect(dots.every(({backgroundColor}) => backgroundColor === theme.lightPalette.ink)).toBe(
+      true,
+    );
+    await act(async () => jest.advanceTimersByTime(1000));
+    expect(hostWithID(screen, 'chat.thinking')).toHaveLength(1);
+    expect(
+      screen.root.findAllByType(Text).some((node) => node.props.children.endsWith('0:01')),
+    ).toBe(true);
+    await act(async () => screen.unmount());
+    expect(clearTimer).toHaveBeenCalledWith(timers.mock.results[i].value);
+  }
+  expect(timers).toHaveBeenCalledTimes(40);
+  expect(loops).toHaveLength(40);
+  expect(
+    loops.every(({start, stop}) => start.mock.calls.length === 1 && stop.mock.calls.length === 1),
+  ).toBe(true);
+  expect(timing).toHaveBeenCalledTimes(40);
+  for (const [, config] of timing.mock.calls) {
+    expect(config).toMatchObject({useNativeDriver: true, isInteraction: false});
+  }
+});
+
+test('Reduce Motion keeps the standing wave visible without starting a loop', async () => {
+  const loop = jest.spyOn(Animated, 'loop');
+  let screen;
+  try {
+    await act(async () => {
+      screen = create(<ThinkingIndicator />);
+    });
+    const dots = hostWithID(screen, 'chat.thinking.dot').map((node) =>
+      StyleSheet.flatten(node.props.style),
+    );
+    expect(dots).toHaveLength(25);
+    expect(new Set(dots.map(({opacity}) => opacity)).size).toBeGreaterThan(2);
+    expect(loop).not.toHaveBeenCalled();
+  } finally {
+    if (screen) await act(async () => screen.unmount());
+  }
+});
+
+test('dark and light bubbles use side-specific surfaces and group across adjacent turns', async () => {
+  const palette = jest
+    .spyOn(theme, 'useTheme')
+    .mockReturnValue({palette: theme.lightPalette, dark: false});
+  const pending = {
+    messages: [{id: 'sending', text: 'sending', status: 'sending', images: []}],
+    render: (message, position) => (
+      <LocalBubble
+        mac="bubble-tests"
+        message={message}
+        position={position}
+        enabled
+        retry={noop}
+        restore={noop}
+      />
+    ),
+  };
+  const render = () =>
+    timeline({
+      turns: [
+        turn('a', user('single'), ai('reply'), user('first'), user('middle')),
+        turn(
+          'b',
+          user('last'),
+          {id: 'tool', type: 'commandExecution', text: 'echo ok'},
+          user('withPending'),
+        ),
+      ],
+      pending,
+    });
+  let screen;
+  try {
+    await act(async () => {
+      screen = create(render());
+    });
+    const userStyles = () =>
+      hostWithID(screen, 'chat.bubble.user').map((node) => StyleSheet.flatten(node.props.style));
+    const assistant = () =>
+      StyleSheet.flatten(hostWithID(screen, 'chat.bubble.assistant')[0].props.style);
+    expect(
+      screen.root
+        .findAllByType(ChatBubble)
+        .filter(({props}) => props.side === 'user')
+        .map(({props}) => props.position),
+    ).toEqual(['single', 'first', 'middle', 'last', 'first', 'last']);
+    expect(
+      userStyles().map(({borderTopRightRadius, borderBottomRightRadius}) => [
+        borderTopRightRadius,
+        borderBottomRightRadius,
+      ]),
+    ).toEqual([
+      [undefined, 7],
+      [undefined, 7],
+      [7, 7],
+      [7, undefined],
+      [undefined, 7],
+      [7, undefined],
+    ]);
+    for (const style of userStyles()) {
+      expect(style).toMatchObject({
+        alignSelf: 'flex-end',
+        maxWidth: '84%',
+        backgroundColor: '#17181B',
+        borderRadius: 20,
+      });
+    }
+    expect(assistant()).toMatchObject({
+      alignSelf: 'flex-start',
+      maxWidth: '92%',
+      backgroundColor: '#FFFFFF',
+      borderBottomLeftRadius: 7,
+    });
+    const tool = screen.root
+      .findAllByType(Text)
+      .find((node) => node.props.children === '命令 · echo ok');
+    expect(tool).toBeDefined();
+    for (let node = tool; node; node = node.parent)
+      expect(node.props?.testID).not.toBe('chat.bubble.assistant');
+
+    palette.mockReturnValue({palette: theme.darkPalette, dark: true});
+    await act(async () => screen.unmount());
+    await act(async () => {
+      screen = create(render());
+    });
+    expect(userStyles().every(({backgroundColor}) => backgroundColor === '#28282C')).toBe(true);
+    expect(assistant().backgroundColor).toBe('#1A1A1D');
+  } finally {
+    if (screen) await act(async () => screen.unmount());
+  }
+});
+
+test('reply presses release for a code swipe and leave code long press and markdown links operational', async () => {
+  useReduceMotion.mockReturnValue(false);
+  const code = 'x'.repeat(220);
+  const url = 'https://example.com/docs';
+  Native.markdown.mockResolvedValue(
+    JSON.stringify([
+      {id: 1, kind: 'p', depth: 0, runs: [{text: 'Open docs', link: url}]},
+      {id: 2, kind: 'code', depth: 0, language: 'sh', body: code},
+    ]),
+  );
+  const sheet = jest.spyOn(ActionSheetIOS, 'showActionSheetWithOptions').mockImplementation(noop);
+  const open = jest.spyOn(Linking, 'openURL').mockResolvedValue();
+  const haptic = jest.spyOn(theme, 'haptic').mockImplementation(noop);
+  const timing = jest.spyOn(Animated, 'timing').mockImplementation(() => ({start: noop}));
+  let screen;
+  try {
+    await act(async () => {
+      screen = create(
+        timeline({
+          turns: [
+            turn(
+              't',
+              ai('reply', '[Open docs](https://example.com/docs)\n~~~sh\n' + code + '\n~~~'),
+            ),
+          ],
+        }),
+      );
+    });
+    const bubble = hostWithID(screen, 'chat.bubble.assistant')[0];
+    const viewport = screen.root.findAll(
+      (node) => node.props?.testID === 'chat.code.scroll' && node.props.horizontal,
+    )[0];
+    expect(viewport.props.directionalLockEnabled).toBe(true);
+    for (let node = viewport.parent; node; node = node.parent) {
+      expect(node.props?.onLongPress).toBeUndefined();
+      expect(node.props?.onStartShouldSetResponder).toBeUndefined();
+    }
+    await act(async () => {
+      bubble.props.onTouchStart({nativeEvent: {pageX: 140, pageY: 160}});
+      bubble.props.onTouchMove({nativeEvent: {pageX: 100, pageY: 160}});
+    });
+    expect(timing.mock.calls.map(([, config]) => config.toValue)).toEqual([0.97, 1]);
+    expect(timing.mock.calls.every(([, config]) => config.useNativeDriver)).toBe(true);
+    await act(async () =>
+      screen.root
+        .findAllByType(Text)
+        .find((node) => node.props.children === 'Open docs')
+        .props.onPress(),
+    );
+    expect(open).toHaveBeenCalledWith(url);
+    await act(async () =>
+      screen.root
+        .findAllByType(Text)
+        .find((node) => node.props.children === code)
+        .props.onLongPress(),
+    );
+    expect(haptic).toHaveBeenCalledWith('light');
+    expect(sheet.mock.lastCall[0].options).toContain('复制代码块');
+  } finally {
+    if (screen) await act(async () => screen.unmount());
+  }
+});
+
+test('history and pagination stay still while new replies and stream identities enter once', async () => {
+  useReduceMotion.mockReturnValue(false);
+  const timing = jest.spyOn(Animated, 'timing').mockImplementation(() => ({start: noop}));
+  const history = turn('history', ai('last'));
+  const older = turn('older', ai('before'));
+  const next = {turn: 'live', id: 'new'};
+  const empty = turn('live', ai('new', ''));
+  const live = turn('live', ai('new'));
+  const render = (turns, enteringReply, preview) =>
+    timeline({
+      turns,
+      enteringReply,
+      children: preview,
+    });
+  let screen;
+  try {
+    await act(async () => {
+      screen = create(render([history]));
+    });
+    await act(async () => screen.update(render([older, history])));
+    expect(replyIdentities({turns: [empty]})).toEqual([]);
+    await act(async () => screen.update(render([older, history, empty])));
+    expect(hostWithID(screen, 'chat.bubble.assistant')).toHaveLength(2);
+    expect(timing).not.toHaveBeenCalled();
+    await act(async () => screen.update(render([older, history, live], next)));
+    expect(timing.mock.calls.map(([, config]) => config.duration)).toEqual([240]);
+    await act(async () => screen.update(render([older, history, live])));
+    await act(async () =>
+      screen.update(
+        render([older, history, live], undefined, <StreamReply key="stream" text="first" enter />),
+      ),
+    );
+    await act(async () =>
+      screen.update(
+        render(
+          [older, history, live],
+          undefined,
+          <StreamReply key="stream" text="first delta" enter={false} />,
+        ),
+      ),
+    );
+    expect(timing.mock.calls.map(([, config]) => config.duration)).toEqual([240, 240]);
+  } finally {
+    if (screen) await act(async () => screen.unmount());
+  }
+});
+
+test('an optimistic message rises once and stops its native motion on unmount', async () => {
+  const timing = jest.spyOn(Animated, 'timing').mockImplementation(() => ({start: noop}));
+  const stop = jest.spyOn(Animated.Value.prototype, 'stopAnimation');
+  const render = (status) => (
+    <ChatReduceMotion.Provider value={false}>
+      <LocalBubble
+        mac="bubble-tests"
+        message={{id: 'local', text: 'message', images: [], status}}
+        enabled
+        retry={noop}
+        restore={noop}
+      />
+    </ChatReduceMotion.Provider>
+  );
+  let screen;
+  await act(async () => {
+    screen = create(render('sending'));
+  });
+  await act(async () => screen.update(render('sent')));
+  expect(timing).toHaveBeenCalledTimes(1);
+  expect(timing.mock.calls[0][1]).toMatchObject({duration: 300, useNativeDriver: true});
+  await act(async () => screen.unmount());
+  expect(stop.mock.contexts).toContain(timing.mock.calls[0][0]);
+});
